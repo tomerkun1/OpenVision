@@ -1,0 +1,91 @@
+name: Build iPhone IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iphone-ipa
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Select newest installed Xcode
+        run: |
+          python3 - <<'PY'
+          import glob, os, re
+          paths = glob.glob('/Applications/Xcode_*.app/Contents/Developer')
+          stable = [p for p in paths if re.search(r'Xcode_[0-9.]+[.]app', p)]
+          if not stable:
+              raise SystemExit('No stable Xcode installation found')
+          chosen = max(stable, key=lambda p: tuple(map(int, re.search(r'Xcode_([0-9.]+)[.]app', p)[1].split('.'))))
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write('DEVELOPER_DIR=' + chosen + '\n')
+          print('Selected:', chosen)
+          PY
+
+      - name: Prepare build configuration
+        run: |
+          cp Config.xcconfig.example Config.xcconfig
+          cp OpenVision/Config/Config.swift.example OpenVision/Config/Config.swift
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build unsigned iPhone app
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project OpenVision.xcodeproj \
+            -scheme OpenVision \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath DerivedData \
+            -clonedSourcePackagesDirPath .spm \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            PRODUCT_BUNDLE_IDENTIFIER=com.tomerkun1.openvision \
+            | tee build.log | xcbeautify --renderer github-actions
+
+      - name: Package IPA for Windows signing
+        run: |
+          test -f DerivedData/Build/Products/Release-iphoneos/OpenVision.app/Info.plist
+          mkdir -p package/Payload
+          ditto DerivedData/Build/Products/Release-iphoneos/OpenVision.app package/Payload/OpenVision.app
+          cd package
+          ditto -c -k --keepParent Payload OpenVision-unsigned.ipa
+          shasum -a 256 OpenVision-unsigned.ipa > OpenVision-unsigned.ipa.sha256
+          echo 'This is an unsigned build test. Meta credentials still need configuration before glasses registration.' > README.txt
+
+      - name: Save installation files
+        uses: actions/upload-artifact@v7
+        with:
+          name: OpenVision-iPhone-unsigned
+          path: |
+            package/OpenVision-unsigned.ipa
+            package/OpenVision-unsigned.ipa.sha256
+            package/README.txt
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Save diagnostic log if build fails
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: OpenVision-build-log
+          path: build.log
+          retention-days: 3
+          if-no-files-found: ignore
